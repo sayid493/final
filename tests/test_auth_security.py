@@ -371,7 +371,11 @@ def test_token_not_exposed_in_auth_json_responses(isolated_auth_env):
 
 def test_cookie_secure_and_expiration_alignment(isolated_auth_env):
     with patch.object(cfg, "TOKEN_EXPIRE_SECONDS", 3600), \
-         patch.object(cfg, "IS_PRODUCTION", True):
+         patch.object(cfg, "IS_PRODUCTION", True), \
+         patch.object(cfg, "R2_ENDPOINT_URL", "https://example.r2.cloudflarestorage.com"), \
+         patch.object(cfg, "R2_BUCKET_NAME", "bedrockvault-mods"), \
+         patch.object(cfg, "R2_ACCESS_KEY_ID", "test-ak"), \
+         patch.object(cfg, "R2_SECRET_ACCESS_KEY", "test-sk"):
         with TestClient(main_mod.app, base_url="https://testserver") as https_client:
             r = https_client.post(
                 "/api/auth/admin-login",
@@ -468,7 +472,11 @@ def test_content_disposition_sanitization_and_unicode(isolated_auth_env):
 
 
 def test_csp_and_hsts_headers_in_production(isolated_auth_env):
-    with patch.object(cfg, "IS_PRODUCTION", True):
+    with patch.object(cfg, "IS_PRODUCTION", True), \
+         patch.object(cfg, "R2_ENDPOINT_URL", "https://example.r2.cloudflarestorage.com"), \
+         patch.object(cfg, "R2_BUCKET_NAME", "bedrockvault-mods"), \
+         patch.object(cfg, "R2_ACCESS_KEY_ID", "test-ak"), \
+         patch.object(cfg, "R2_SECRET_ACCESS_KEY", "test-sk"):
         with TestClient(main_mod.app, base_url="https://testserver") as https_client:
             r_https = https_client.get("/api/health")
             assert r_https.status_code == 200

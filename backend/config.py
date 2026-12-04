@@ -75,6 +75,15 @@ AUTH_RATE_LIMIT_REGISTER_MAX = int(os.environ.get("MCPE_AUTH_RATE_LIMIT_REGISTER
 AUTH_RATE_LIMIT_REGISTER_WINDOW = int(os.environ.get("MCPE_AUTH_RATE_LIMIT_REGISTER_WINDOW", "900"))
 TRUSTED_PROXIES = [p.strip() for p in os.environ.get("MCPE_TRUSTED_PROXIES", "").split(",") if p.strip()]
 
+# Cloudflare R2 Object Storage Configuration (S3-compatible, Private Bucket)
+R2_ENDPOINT_URL = os.environ.get("R2_ENDPOINT_URL", "").strip()
+R2_BUCKET_NAME = os.environ.get("R2_BUCKET_NAME", "").strip()
+R2_ACCESS_KEY_ID = os.environ.get("R2_ACCESS_KEY_ID", "").strip()
+R2_SECRET_ACCESS_KEY = os.environ.get("R2_SECRET_ACCESS_KEY", "").strip()
+R2_REGION = os.environ.get("R2_REGION", "auto").strip() or "auto"
+R2_MODS_PREFIX = "mods/"
+R2_IMAGES_PREFIX = "images/"
+
 # Single Admin Account Configuration (override via environment variables)
 ADMIN_USERNAME = os.environ.get("MCPE_ADMIN_USERNAME", "").strip()
 ADMIN_EMAIL = os.environ.get("MCPE_ADMIN_EMAIL", "").strip()
@@ -134,6 +143,21 @@ def validate_config() -> None:
     for name, value in positive_limits.items():
         if value <= 0:
             raise ValueError(f"Yapılandırma ayarı '{name}' pozitif olmalıdır (mevcut: {value}).")
+
+    r2_values = {
+        "R2_ENDPOINT_URL": R2_ENDPOINT_URL,
+        "R2_BUCKET_NAME": R2_BUCKET_NAME,
+        "R2_ACCESS_KEY_ID": R2_ACCESS_KEY_ID,
+        "R2_SECRET_ACCESS_KEY": R2_SECRET_ACCESS_KEY,
+    }
+    set_count = sum(1 for v in r2_values.values() if v)
+    if 0 < set_count < len(r2_values):
+        missing = [k for k, v in r2_values.items() if not v]
+        raise ValueError(
+            f"Eksik Cloudflare R2 yapılandırması: {', '.join(missing)} ortam değişkenleri ayarlanmalıdır."
+        )
+    if set_count == len(r2_values) and not R2_ENDPOINT_URL.startswith(("https://", "http://")):
+        raise ValueError("R2_ENDPOINT_URL geçerli bir http(s):// adresi olmalıdır.")
 
 
 validate_config()

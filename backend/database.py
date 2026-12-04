@@ -121,6 +121,21 @@ def init_db() -> None:
                 meta_key TEXT PRIMARY KEY,
                 meta_value INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS r2_delete_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                object_key TEXT NOT NULL UNIQUE,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at INTEGER NOT NULL DEFAULT 0,
+                lease_until INTEGER NOT NULL DEFAULT 0,
+                lease_token TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_r2_delete_queue_due
+            ON r2_delete_queue(next_attempt_at, lease_until);
             """
         )
 
@@ -128,6 +143,11 @@ def init_db() -> None:
         user_cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
         if "token_version" not in user_cols:
             conn.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
+
+        # Backward-compatible migration for existing r2_delete_queue lacking lease_token
+        queue_cols = {r[1] for r in conn.execute("PRAGMA table_info(r2_delete_queue)").fetchall()}
+        if "lease_token" not in queue_cols:
+            conn.execute("ALTER TABLE r2_delete_queue ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''")
 
         # Seed initial categories if table is empty
         cat_count = conn.execute("SELECT COUNT(*) FROM categories").fetchone()[0]

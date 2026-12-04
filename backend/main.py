@@ -17,7 +17,7 @@ from typing import List, Optional
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -44,6 +44,19 @@ from .config import (
     UPLOAD_CHUNK_SIZE,
 )
 from .database import get_db, init_db
+import logging
+from .r2_storage import (
+    build_object_key,
+    delete_stored_object,
+    enqueue_r2_delete,
+    is_r2_enabled,
+    open_r2_stream,
+    process_r2_delete_queue_batch,
+    start_r2_delete_worker,
+    stop_r2_delete_worker,
+    store_validated_file,
+    validate_r2_runtime_config,
+)
 from .utils import (
     atomic_move_no_overwrite,
     extract_youtube_id,
@@ -117,9 +130,20 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     )
 
 
+_storage_logger = logging.getLogger("bedrockvault.storage")
+
+
 @app.on_event("startup")
 def on_startup() -> None:
+    if cfg.IS_PRODUCTION:
+        validate_r2_runtime_config(require_in_production=True)
     init_db()
+    start_r2_delete_worker()
+
+
+@app.on_event("shutdown")
+def on_shutdown() -> None:
+    stop_r2_delete_worker()
 
 
 # ---------- Pydantic Schemas ----------
@@ -251,14 +275,42 @@ async def _save_upload_file(
         if dest_path.exists():
             raise HTTPException(status_code=500, detail="Dosya adı çakışması oluştu.")
 
-        if allowed_exts == ALLOWED_IMAGE_EXTENSIONS:
-            final_size = validate_and_reencode_image(tmp_path, ext, dest_path)
-        elif allowed_exts == ALLOWED_MOD_EXTENSIONS:
-            validate_mod_archive(tmp_path)
-            atomic_move_no_overwrite(tmp_path, dest_path)
-            final_size = size
-        else:
-            raise HTTPException(status_code=415, detail="Desteklenmeyen dosya türü.")
+        r2_active = is_r2_enabled()
+        reenc_tmp: Optional[Path] = None
+        try:
+            if allowed_exts == ALLOWED_IMAGE_EXTENSIONS:
+                img_mime, _ = mimetypes.guess_type(unique_name)
+                if r2_active:
+                    reenc_tmp = target_dir / f".reenc_out_{secrets.token_hex(16)}{ext}"
+                    final_size = validate_and_reencode_image(tmp_path, ext, reenc_tmp)
+                    store_validated_file(
+                        reenc_tmp,
+                        target_dir,
+                        cfg.R2_IMAGES_PREFIX,
+                        unique_name,
+                        content_type=img_mime or "image/png",
+                    )
+                else:
+                    final_size = validate_and_reencode_image(tmp_path, ext, dest_path)
+            elif allowed_exts == ALLOWED_MOD_EXTENSIONS:
+                validate_mod_archive(tmp_path)
+                mod_mime = "application/zip" if ext == ".zip" else "application/octet-stream"
+                store_validated_file(
+                    tmp_path,
+                    target_dir,
+                    cfg.R2_MODS_PREFIX,
+                    unique_name,
+                    content_type=mod_mime,
+                )
+                final_size = size
+            else:
+                raise HTTPException(status_code=415, detail="Desteklenmeyen dosya türü.")
+        finally:
+            if reenc_tmp is not None and reenc_tmp.exists():
+                try:
+                    reenc_tmp.unlink()
+                except OSError:
+                    pass
 
         return unique_name, orig_name, final_size, ext
     finally:
@@ -270,15 +322,41 @@ async def _save_upload_file(
                 pass
 
 
-def _delete_stored_file(target_dir: Path, filename: Optional[str]) -> None:
+def _storage_prefix_for_dir(target_dir: Path) -> str:
+    return cfg.R2_MODS_PREFIX if target_dir == MODS_STORAGE_DIR else cfg.R2_IMAGES_PREFIX
+
+
+def _delete_stored_file(target_dir: Path, filename: Optional[str]) -> bool:
     if not filename:
-        return
-    p = resolve_safe_storage_path(target_dir, filename)
-    if p and p.exists() and p.is_file():
+        return True
+    return delete_stored_object(target_dir, _storage_prefix_for_dir(target_dir), filename)
+
+
+def _enqueue_deletes_in_tx(conn, items: list[tuple[Path, Optional[str]]]) -> None:
+    for directory, fn in items:
+        if not fn:
+            continue
+        key = build_object_key(_storage_prefix_for_dir(directory), fn)
+        enqueue_r2_delete(conn, key)
+
+
+def _cleanup_failed_upload_files(items: list[tuple[Path, Optional[str]]]) -> None:
+    for directory, fn in items:
+        if not fn:
+            continue
+        if _delete_stored_file(directory, fn):
+            continue
         try:
-            p.unlink()
-        except Exception:
-            pass
+            if is_r2_enabled():
+                key = build_object_key(_storage_prefix_for_dir(directory), fn)
+                with get_db() as conn:
+                    enqueue_r2_delete(conn, key)
+        except Exception as exc:
+            _storage_logger.error(
+                "Rollback R2 cleanup and DB outbox enqueue failed for file=%s error=%s",
+                fn,
+                type(exc).__name__,
+            )
 
 
 def _is_trusted_proxy(ip_str: str) -> bool:
@@ -811,6 +889,11 @@ def get_mod_detail(slug_or_id: str, user: Optional[dict] = Depends(get_current_u
 @app.get("/api/mods/{mod_id}/download")
 def direct_download_mod(mod_id: int, user: Optional[dict] = Depends(get_current_user_optional)):
     is_admin = bool(user and user.get("role") == "admin")
+    r2_active = is_r2_enabled()
+    stream_iter = None
+    stream_len = None
+    file_path = None
+
     with get_db() as conn:
         row = conn.execute("SELECT * FROM mods WHERE id = ?", (mod_id,)).fetchone()
         if not row:
@@ -820,16 +903,21 @@ def direct_download_mod(mod_id: int, user: Optional[dict] = Depends(get_current_
         if not row["mod_filename"]:
             raise HTTPException(status_code=404, detail="Bu moda ait yüklenmiş bir dosya bulunamadı.")
 
-        file_path = resolve_safe_storage_path(MODS_STORAGE_DIR, row["mod_filename"])
-        if not file_path or not file_path.exists():
-            raise HTTPException(status_code=404, detail="Mod dosyası sunucuda bulunamadı.")
-
-        conn.execute("UPDATE mods SET download_count = download_count + 1 WHERE id = ?", (mod_id,))
         download_name = row["mod_original_filename"] or f"{row['slug']}{row['mod_file_ext'] or '.mcaddon'}"
         # Ensure exact extension is preserved for Android & Minecraft import
         ext = (row["mod_file_ext"] or Path(download_name).suffix).lower()
         if ext and not download_name.lower().endswith(ext):
             download_name = f"{download_name}{ext}"
+
+        if r2_active:
+            stream_iter, stream_len, _ = open_r2_stream(cfg.R2_MODS_PREFIX, row["mod_filename"])
+        else:
+            file_path = resolve_safe_storage_path(MODS_STORAGE_DIR, row["mod_filename"])
+            if not file_path or not file_path.exists():
+                raise HTTPException(status_code=404, detail="Mod dosyası sunucuda bulunamadı.")
+
+        conn.execute("UPDATE mods SET download_count = download_count + 1 WHERE id = ?", (mod_id,))
+        fallback_size = row["mod_file_size"]
 
     # Android/Mobile compatible direct download headers
     mime_map = {
@@ -839,21 +927,43 @@ def direct_download_mod(mod_id: int, user: Optional[dict] = Depends(get_current_
         ".zip": "application/zip",
     }
     media_type = mime_map.get(ext, "application/octet-stream")
+    headers = {
+        "Content-Disposition": _build_content_disposition(download_name),
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+    }
+    if r2_active:
+        effective_len = stream_len if stream_len is not None else (fallback_size or None)
+        if effective_len is not None:
+            headers["Content-Length"] = str(effective_len)
+        return StreamingResponse(stream_iter, media_type=media_type, headers=headers)
+
     return FileResponse(
         path=str(file_path),
         media_type=media_type,
         filename=download_name,
-        headers={
-            "Content-Disposition": _build_content_disposition(download_name),
-            "X-Content-Type-Options": "nosniff",
-            "Cache-Control": "no-store",
-        },
+        headers=headers,
     )
 
 
 # ---------- Media Serving ----------
 @app.get("/api/media/images/{filename}")
 def serve_image(filename: str):
+    if is_r2_enabled():
+        stream_iter, stream_len, r2_ct = open_r2_stream(cfg.R2_IMAGES_PREFIX, filename)
+        mime, _ = mimetypes.guess_type(filename)
+        headers = {
+            "Cache-Control": "public, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if stream_len is not None:
+            headers["Content-Length"] = str(stream_len)
+        return StreamingResponse(
+            stream_iter,
+            media_type=mime or r2_ct or "image/png",
+            headers=headers,
+        )
+
     file_path = resolve_safe_storage_path(IMAGES_STORAGE_DIR, filename)
     if not file_path or not file_path.exists():
         raise HTTPException(status_code=404, detail="Görsel bulunamadı.")
@@ -1021,11 +1131,13 @@ async def admin_create_mod(
             return {"mod": _serialize_mod(conn, created_row, include_details=True)}
     except Exception:
         # Rollback uploaded files on error
-        _delete_stored_file(IMAGES_STORAGE_DIR, cover_fn)
-        _delete_stored_file(IMAGES_STORAGE_DIR, thumb_fn)
-        _delete_stored_file(MODS_STORAGE_DIR, mod_fn)
-        for g_fn in saved_gallery:
-            _delete_stored_file(IMAGES_STORAGE_DIR, g_fn)
+        rollback_items: list[tuple[Path, Optional[str]]] = [
+            (IMAGES_STORAGE_DIR, cover_fn),
+            (IMAGES_STORAGE_DIR, thumb_fn),
+            (MODS_STORAGE_DIR, mod_fn),
+            *[(IMAGES_STORAGE_DIR, g_fn) for g_fn in saved_gallery],
+        ]
+        _cleanup_failed_upload_files(rollback_items)
         raise
 
 
@@ -1180,15 +1292,21 @@ async def admin_update_mod(
                         (mod_id, g_fn, idx),
                     )
 
+            if old_to_delete and is_r2_enabled():
+                _enqueue_deletes_in_tx(conn, old_to_delete)
+
             updated_row = conn.execute("SELECT * FROM mods WHERE id = ?", (mod_id,)).fetchone()
             result = _serialize_mod(conn, updated_row, include_details=True)
     except Exception:
-        for directory, fn in newly_saved:
-            _delete_stored_file(directory, fn)
+        _cleanup_failed_upload_files(newly_saved)
         raise
 
-    for directory, fn in old_to_delete:
-        _delete_stored_file(directory, fn)
+    if old_to_delete:
+        if is_r2_enabled():
+            process_r2_delete_queue_batch()
+        else:
+            for directory, fn in old_to_delete:
+                _delete_stored_file(directory, fn)
     return {"mod": result}
 
 
@@ -1215,24 +1333,34 @@ def admin_toggle_mod_flags(
 
 @app.delete("/api/admin/mods/{mod_id}")
 def admin_delete_mod(mod_id: int, _admin: dict = Depends(require_admin)):
+    r2_active = is_r2_enabled()
     with get_db() as conn:
         row = conn.execute("SELECT * FROM mods WHERE id = ?", (mod_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Mod bulunamadı.")
         gallery = conn.execute("SELECT image_filename FROM mod_images WHERE mod_id = ?", (mod_id,)).fetchall()
+        to_delete: list[tuple[Path, Optional[str]]] = [
+            (IMAGES_STORAGE_DIR, row["cover_image"]),
+            (IMAGES_STORAGE_DIR, row["thumbnail_image"]),
+            (MODS_STORAGE_DIR, row["mod_filename"]),
+            *[(IMAGES_STORAGE_DIR, g["image_filename"]) for g in gallery],
+        ]
+        if r2_active:
+            _enqueue_deletes_in_tx(conn, to_delete)
         conn.execute("DELETE FROM mods WHERE id = ?", (mod_id,))
 
-    _delete_stored_file(IMAGES_STORAGE_DIR, row["cover_image"])
-    _delete_stored_file(IMAGES_STORAGE_DIR, row["thumbnail_image"])
-    _delete_stored_file(MODS_STORAGE_DIR, row["mod_filename"])
-    for g in gallery:
-        _delete_stored_file(IMAGES_STORAGE_DIR, g["image_filename"])
+    if r2_active:
+        process_r2_delete_queue_batch()
+    else:
+        for directory, fn in to_delete:
+            _delete_stored_file(directory, fn)
 
     return {"message": "Mod ve ilişkili dosyalar kalıcı olarak silindi."}
 
 
 @app.delete("/api/admin/mods/{mod_id}/gallery/{image_id}")
 def admin_delete_gallery_image(mod_id: int, image_id: int, _admin: dict = Depends(require_admin)):
+    r2_active = is_r2_enabled()
     with get_db() as conn:
         row = conn.execute(
             "SELECT id, image_filename FROM mod_images WHERE id = ? AND mod_id = ?",
@@ -1240,8 +1368,13 @@ def admin_delete_gallery_image(mod_id: int, image_id: int, _admin: dict = Depend
         ).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Galeri görseli bulunamadı.")
+        if r2_active:
+            _enqueue_deletes_in_tx(conn, [(IMAGES_STORAGE_DIR, row["image_filename"])])
         conn.execute("DELETE FROM mod_images WHERE id = ?", (image_id,))
-    _delete_stored_file(IMAGES_STORAGE_DIR, row["image_filename"])
+    if r2_active:
+        process_r2_delete_queue_batch()
+    else:
+        _delete_stored_file(IMAGES_STORAGE_DIR, row["image_filename"])
     return {"message": "Görsel silindi."}
 
 
@@ -1277,7 +1410,7 @@ async def admin_create_category(
             cat_row = conn.execute("SELECT * FROM categories WHERE id = ?", (cur.lastrowid,)).fetchone()
             return {"category": _serialize_category(cat_row)}
     except Exception:
-        _delete_stored_file(IMAGES_STORAGE_DIR, img_fn)
+        _cleanup_failed_upload_files([(IMAGES_STORAGE_DIR, img_fn)])
         raise
 
 
@@ -1321,25 +1454,36 @@ async def admin_update_category(
                 "UPDATE categories SET name = ?, slug = ?, description = ?, image_filename = ? WHERE id = ?",
                 (clean_name, slug, description.strip(), img_fn, cat_id),
             )
+            if old_img and is_r2_enabled():
+                _enqueue_deletes_in_tx(conn, [(IMAGES_STORAGE_DIR, old_img)])
             cat_row = conn.execute("SELECT * FROM categories WHERE id = ?", (cat_id,)).fetchone()
     except Exception:
         if new_img:
-            _delete_stored_file(IMAGES_STORAGE_DIR, new_img)
+            _cleanup_failed_upload_files([(IMAGES_STORAGE_DIR, new_img)])
         raise
 
     if old_img:
-        _delete_stored_file(IMAGES_STORAGE_DIR, old_img)
+        if is_r2_enabled():
+            process_r2_delete_queue_batch()
+        else:
+            _delete_stored_file(IMAGES_STORAGE_DIR, old_img)
     return {"category": _serialize_category(cat_row)}
 
 
 @app.delete("/api/admin/categories/{cat_id}")
 def admin_delete_category(cat_id: int, _admin: dict = Depends(require_admin)):
+    r2_active = is_r2_enabled()
     with get_db() as conn:
         existing = conn.execute("SELECT * FROM categories WHERE id = ?", (cat_id,)).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Kategori bulunamadı.")
+        if r2_active and existing["image_filename"]:
+            _enqueue_deletes_in_tx(conn, [(IMAGES_STORAGE_DIR, existing["image_filename"])])
         conn.execute("DELETE FROM categories WHERE id = ?", (cat_id,))
-    _delete_stored_file(IMAGES_STORAGE_DIR, existing["image_filename"])
+    if r2_active and existing["image_filename"]:
+        process_r2_delete_queue_batch()
+    else:
+        _delete_stored_file(IMAGES_STORAGE_DIR, existing["image_filename"])
     return {"message": "Kategori silindi."}
 
 
