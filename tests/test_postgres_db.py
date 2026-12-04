@@ -389,7 +389,7 @@ def test_pg_category_mod_crud_versions_fk_and_rollback():
                 data={"title": "PG Mod", "category_id": str(cat_id), "versions": '["1.21.50", "1.21.50", "1.21.40"]'},
                 headers=csrf,
             )
-            assert m_resp.status_code == 200
+            assert m_resp.status_code == 201
             mod_id = m_resp.json()["mod"]["id"]
             assert sorted(m_resp.json()["mod"]["versions"]) == ["1.21.40", "1.21.50"]
 
