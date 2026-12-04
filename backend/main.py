@@ -43,7 +43,16 @@ from .config import (
     TEMPLATES_DIR,
     UPLOAD_CHUNK_SIZE,
 )
-from .database import get_db, init_db
+from .database import (
+    begin_write_tx,
+    close_db_pool,
+    db_execute,
+    get_db,
+    init_db,
+    init_db_pool,
+    insert_returning_id,
+    utc_now_sql,
+)
 import logging
 from .r2_storage import (
     build_object_key,
@@ -137,6 +146,7 @@ _storage_logger = logging.getLogger("bedrockvault.storage")
 def on_startup() -> None:
     if cfg.IS_PRODUCTION:
         validate_r2_runtime_config(require_in_production=True)
+    init_db_pool()
     init_db()
     start_r2_delete_worker()
 
@@ -144,6 +154,7 @@ def on_startup() -> None:
 @app.on_event("shutdown")
 def on_shutdown() -> None:
     stop_r2_delete_worker()
+    close_db_pool()
 
 
 # ---------- Pydantic Schemas ----------
@@ -186,7 +197,8 @@ def _serialize_mod(conn, row, include_details: bool = True) -> dict:
 
     # Category info
     if d.get("category_id"):
-        cat = conn.execute(
+        cat = db_execute(
+            conn,
             "SELECT id, name, slug, image_filename FROM categories WHERE id = ?",
             (d["category_id"],),
         ).fetchone()
@@ -195,7 +207,8 @@ def _serialize_mod(conn, row, include_details: bool = True) -> dict:
         d["category"] = None
 
     # Versions
-    versions_rows = conn.execute(
+    versions_rows = db_execute(
+        conn,
         "SELECT version FROM mod_versions WHERE mod_id = ? ORDER BY version DESC",
         (mod_id,),
     ).fetchall()
@@ -213,7 +226,8 @@ def _serialize_mod(conn, row, include_details: bool = True) -> dict:
     d["download_url"] = f"/api/mods/{mod_id}/download" if d["has_file"] else None
 
     if include_details:
-        gallery_rows = conn.execute(
+        gallery_rows = db_execute(
+            conn,
             "SELECT id, image_filename, caption, sort_order FROM mod_images WHERE mod_id = ? ORDER BY sort_order ASC, id ASC",
             (mod_id,),
         ).fetchall()
@@ -466,22 +480,25 @@ def _cleanup_expired_rate_limits(now: int, force: bool = False) -> int:
         cutoff_window = now - max_window
         deleted = 0
         with get_db() as conn:
-            conn.execute("BEGIN IMMEDIATE;")
+            begin_write_tx(conn)
             if not force:
-                meta_row = conn.execute(
-                    "SELECT meta_value FROM auth_rate_limit_meta WHERE meta_key = 'last_cleanup_ts'"
+                meta_row = db_execute(
+                    conn,
+                    "SELECT meta_value FROM auth_rate_limit_meta WHERE meta_key = 'last_cleanup_ts'",
                 ).fetchone()
                 if meta_row is not None:
                     db_last_ts = int(meta_row["meta_value"])
                     if (now - db_last_ts) < _RATE_LIMIT_CLEANUP_INTERVAL:
                         _LAST_RATE_LIMIT_CLEANUP_TS = db_last_ts
                         return 0
-            cur = conn.execute(
+            cur = db_execute(
+                conn,
                 "DELETE FROM auth_rate_limits WHERE blocked_until <= ? AND window_start <= ?",
                 (now, cutoff_window),
             )
             deleted = cur.rowcount
-            conn.execute(
+            db_execute(
+                conn,
                 """
                 INSERT INTO auth_rate_limit_meta (meta_key, meta_value)
                 VALUES ('last_cleanup_ts', ?)
@@ -504,7 +521,8 @@ def _check_auth_rate_limit(
     with get_db() as conn:
         ip_acct_fails = 0
         for bkey in ip_buckets:
-            row = conn.execute(
+            row = db_execute(
+                conn,
                 "SELECT fail_count, window_start, blocked_until FROM auth_rate_limits WHERE bucket_key = ?",
                 (bkey,),
             ).fetchone()
@@ -524,7 +542,8 @@ def _check_auth_rate_limit(
         # before enforcing global acct_bucket 429, scaling threshold with max_attempts.
         acct_trigger_fails = max(2, max_attempts // 2)
         if acct_bucket and ip_acct_fails >= acct_trigger_fails:
-            arow = conn.execute(
+            arow = db_execute(
+                conn,
                 "SELECT fail_count, window_start, blocked_until FROM auth_rate_limits WHERE bucket_key = ?",
                 (acct_bucket,),
             ).fetchone()
@@ -540,9 +559,10 @@ def _check_auth_rate_limit(
 def _record_auth_failure(buckets: list[str], max_attempts: int, window_seconds: int) -> None:
     now = _now_ts()
     with get_db() as conn:
-        conn.execute("BEGIN IMMEDIATE;")
+        begin_write_tx(conn)
         for bkey in buckets:
-            conn.execute(
+            db_execute(
+                conn,
                 """
                 INSERT INTO auth_rate_limits (bucket_key, fail_count, window_start, blocked_until, updated_at)
                 VALUES (?, 1, ?, CASE WHEN ? <= 1 THEN (? + ?) ELSE 0 END, ?)
@@ -579,9 +599,9 @@ def _reset_auth_buckets(buckets: list[str]) -> None:
     if not buckets:
         return
     with get_db() as conn:
-        conn.execute("BEGIN IMMEDIATE;")
+        begin_write_tx(conn)
         for bkey in buckets:
-            conn.execute("DELETE FROM auth_rate_limits WHERE bucket_key = ?", (bkey,))
+            db_execute(conn, "DELETE FROM auth_rate_limits WHERE bucket_key = ?", (bkey,))
 
 
 COMMON_WEAK_PASSWORDS = {
@@ -639,7 +659,7 @@ def get_available_versions():
     with get_db() as conn:
         db_versions = [
             r["version"]
-            for r in conn.execute("SELECT DISTINCT version FROM mod_versions ORDER BY version DESC").fetchall()
+            for r in db_execute(conn, "SELECT DISTINCT version FROM mod_versions ORDER BY version DESC").fetchall()
         ]
     combined = list(dict.fromkeys(DEFAULT_MC_VERSIONS + db_versions))
     return {"versions": combined}
@@ -669,8 +689,9 @@ def register_user(payload: RegisterRequest, request: Request, response: Response
 
     pw_hash = hash_password(payload.password)
     with get_db() as conn:
-        exists = conn.execute(
-            "SELECT id FROM users WHERE username = ? OR email = ?",
+        exists = db_execute(
+            conn,
+            "SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)",
             (username, email),
         ).fetchone()
         if exists:
@@ -678,11 +699,11 @@ def register_user(payload: RegisterRequest, request: Request, response: Response
             raise HTTPException(status_code=409, detail="Bu kullanıcı adı veya e-posta zaten kayıtlı.")
 
         # Always force role='user' on public registration
-        cur = conn.execute(
+        user_id = insert_returning_id(
+            conn,
             "INSERT INTO users (username, email, password_hash, role, token_version) VALUES (?, ?, ?, 'user', 1)",
             (username, email, pw_hash),
         )
-        user_id = cur.lastrowid
 
     _record_auth_failure(reg_buckets, cfg.AUTH_RATE_LIMIT_REGISTER_MAX, cfg.AUTH_RATE_LIMIT_REGISTER_WINDOW)
     token = create_access_token(user_id, username, "user", token_version=1)
@@ -710,9 +731,10 @@ def login_user(payload: LoginRequest, request: Request, response: Response):
     )
 
     with get_db() as conn:
-        row = conn.execute(
-            "SELECT id, username, email, password_hash, role, is_active, token_version FROM users WHERE username = ? OR email = ?",
-            (ident, ident.lower()),
+        row = db_execute(
+            conn,
+            "SELECT id, username, email, password_hash, role, is_active, token_version FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)",
+            (ident, ident),
         ).fetchone()
 
     stored_hash = row["password_hash"] if row else DUMMY_PASSWORD_HASH
@@ -748,9 +770,10 @@ def login_admin(payload: LoginRequest, request: Request, response: Response):
     )
 
     with get_db() as conn:
-        row = conn.execute(
-            "SELECT id, username, email, password_hash, role, is_active, token_version FROM users WHERE (username = ? OR email = ?) AND role = 'admin'",
-            (ident, ident.lower()),
+        row = db_execute(
+            conn,
+            "SELECT id, username, email, password_hash, role, is_active, token_version FROM users WHERE (LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)) AND role = 'admin'",
+            (ident, ident),
         ).fetchone()
 
     stored_hash = row["password_hash"] if row else DUMMY_PASSWORD_HASH
@@ -796,7 +819,8 @@ def get_me(request: Request, response: Response, user: Optional[dict] = Depends(
 @app.get("/api/categories")
 def list_categories():
     with get_db() as conn:
-        rows = conn.execute(
+        rows = db_execute(
+            conn,
             """
             SELECT c.*,
                    (SELECT COUNT(*) FROM mods m WHERE m.category_id = c.id AND m.is_published = 1) AS mod_count
@@ -822,7 +846,7 @@ def list_mods(
 
     if q and q.strip():
         like = f"%{q.strip()}%"
-        where_clauses.append("(m.title LIKE ? OR m.short_description LIKE ? OR m.detailed_description LIKE ?)")
+        where_clauses.append("(LOWER(m.title) LIKE LOWER(?) OR LOWER(m.short_description) LIKE LOWER(?) OR LOWER(m.detailed_description) LIKE LOWER(?))")
         params.extend([like, like, like])
 
     if category and category.strip() and category.strip().lower() != "all":
@@ -831,7 +855,7 @@ def list_mods(
             where_clauses.append("m.category_id = ?")
             params.append(int(cat_val))
         else:
-            where_clauses.append("m.category_id IN (SELECT id FROM categories WHERE slug = ? OR name = ?)")
+            where_clauses.append("m.category_id IN (SELECT id FROM categories WHERE slug = ? OR LOWER(name) = LOWER(?))")
             params.extend([cat_val, cat_val])
 
     if version and version.strip() and version.strip().lower() != "all":
@@ -850,8 +874,9 @@ def list_mods(
 
     where_sql = " AND ".join(where_clauses)
     with get_db() as conn:
-        total = conn.execute(f"SELECT COUNT(*) FROM mods m WHERE {where_sql}", params).fetchone()[0]
-        rows = conn.execute(
+        total = db_execute(conn, f"SELECT COUNT(*) AS cnt FROM mods m WHERE {where_sql}", params).fetchone()["cnt"]
+        rows = db_execute(
+            conn,
             f"SELECT m.* FROM mods m WHERE {where_sql} ORDER BY {order_by} LIMIT ? OFFSET ?",
             [*params, limit, offset],
         ).fetchall()
@@ -875,9 +900,9 @@ def get_mod_detail(slug_or_id: str, user: Optional[dict] = Depends(get_current_u
     is_admin = bool(user and user.get("role") == "admin")
     with get_db() as conn:
         if slug_or_id.isdigit():
-            row = conn.execute("SELECT * FROM mods WHERE id = ?", (int(slug_or_id),)).fetchone()
+            row = db_execute(conn, "SELECT * FROM mods WHERE id = ?", (int(slug_or_id),)).fetchone()
         else:
-            row = conn.execute("SELECT * FROM mods WHERE slug = ?", (slug_or_id,)).fetchone()
+            row = db_execute(conn, "SELECT * FROM mods WHERE slug = ?", (slug_or_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Mod bulunamadı.")
         if not row["is_published"] and not is_admin:
@@ -895,7 +920,7 @@ def direct_download_mod(mod_id: int, user: Optional[dict] = Depends(get_current_
     file_path = None
 
     with get_db() as conn:
-        row = conn.execute("SELECT * FROM mods WHERE id = ?", (mod_id,)).fetchone()
+        row = db_execute(conn, "SELECT * FROM mods WHERE id = ?", (mod_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Mod bulunamadı.")
         if not row["is_published"] and not is_admin:
@@ -916,7 +941,7 @@ def direct_download_mod(mod_id: int, user: Optional[dict] = Depends(get_current_
             if not file_path or not file_path.exists():
                 raise HTTPException(status_code=404, detail="Mod dosyası sunucuda bulunamadı.")
 
-        conn.execute("UPDATE mods SET download_count = download_count + 1 WHERE id = ?", (mod_id,))
+        db_execute(conn, "UPDATE mods SET download_count = download_count + 1 WHERE id = ?", (mod_id,))
         fallback_size = row["mod_file_size"]
 
     # Android/Mobile compatible direct download headers
@@ -979,11 +1004,11 @@ def serve_image(filename: str):
 @app.get("/api/admin/stats")
 def admin_stats(_admin: dict = Depends(require_admin)):
     with get_db() as conn:
-        total_mods = conn.execute("SELECT COUNT(*) FROM mods").fetchone()[0]
-        published_mods = conn.execute("SELECT COUNT(*) FROM mods WHERE is_published = 1").fetchone()[0]
-        total_categories = conn.execute("SELECT COUNT(*) FROM categories").fetchone()[0]
-        total_downloads = conn.execute("SELECT COALESCE(SUM(download_count), 0) FROM mods").fetchone()[0]
-        total_users = conn.execute("SELECT COUNT(*) FROM users WHERE role = 'user'").fetchone()[0]
+        total_mods = db_execute(conn, "SELECT COUNT(*) AS cnt FROM mods").fetchone()["cnt"]
+        published_mods = db_execute(conn, "SELECT COUNT(*) AS cnt FROM mods WHERE is_published = 1").fetchone()["cnt"]
+        total_categories = db_execute(conn, "SELECT COUNT(*) AS cnt FROM categories").fetchone()["cnt"]
+        total_downloads = db_execute(conn, "SELECT COALESCE(SUM(download_count), 0) AS total_dl FROM mods").fetchone()["total_dl"]
+        total_users = db_execute(conn, "SELECT COUNT(*) AS cnt FROM users WHERE role = 'user'").fetchone()["cnt"]
     return {
         "stats": {
             "total_mods": total_mods,
@@ -998,7 +1023,7 @@ def admin_stats(_admin: dict = Depends(require_admin)):
 @app.get("/api/admin/mods")
 def admin_list_mods(_admin: dict = Depends(require_admin)):
     with get_db() as conn:
-        rows = conn.execute("SELECT * FROM mods ORDER BY updated_at DESC, id DESC").fetchall()
+        rows = db_execute(conn, "SELECT * FROM mods ORDER BY updated_at DESC, id DESC").fetchall()
         mods = [_serialize_mod(conn, r, include_details=True) for r in rows]
     return {"mods": mods}
 
@@ -1078,11 +1103,12 @@ async def admin_create_mod(
         with get_db() as conn:
             slug = base_slug
             suffix = 1
-            while conn.execute("SELECT id FROM mods WHERE slug = ?", (slug,)).fetchone():
+            while db_execute(conn, "SELECT id FROM mods WHERE slug = ?", (slug,)).fetchone():
                 slug = f"{base_slug}-{suffix}"
                 suffix += 1
 
-            cur = conn.execute(
+            mod_id = insert_returning_id(
+                conn,
                 """
                 INSERT INTO mods (
                     title, slug, short_description, detailed_description, features, install_instructions,
@@ -1113,21 +1139,22 @@ async def admin_create_mod(
                     int(is_published),
                 ),
             )
-            mod_id = cur.lastrowid
 
             for ver in dict.fromkeys(versions_list):
                 if ver:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO mod_versions (mod_id, version) VALUES (?, ?)",
+                    db_execute(
+                        conn,
+                        "INSERT INTO mod_versions (mod_id, version) VALUES (?, ?) ON CONFLICT (mod_id, version) DO NOTHING",
                         (mod_id, ver),
                     )
             for idx, g_fn in enumerate(saved_gallery):
-                conn.execute(
+                db_execute(
+                    conn,
                     "INSERT INTO mod_images (mod_id, image_filename, sort_order) VALUES (?, ?, ?)",
                     (mod_id, g_fn, idx),
                 )
 
-            created_row = conn.execute("SELECT * FROM mods WHERE id = ?", (mod_id,)).fetchone()
+            created_row = db_execute(conn, "SELECT * FROM mods WHERE id = ?", (mod_id,)).fetchone()
             return {"mod": _serialize_mod(conn, created_row, include_details=True)}
     except Exception:
         # Rollback uploaded files on error
@@ -1164,7 +1191,7 @@ async def admin_update_mod(
     _admin: dict = Depends(require_admin),
 ):
     with get_db() as conn:
-        existing = conn.execute("SELECT * FROM mods WHERE id = ?", (mod_id,)).fetchone()
+        existing = db_execute(conn, "SELECT * FROM mods WHERE id = ?", (mod_id,)).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Mod bulunamadı.")
 
@@ -1241,14 +1268,15 @@ async def admin_update_mod(
                 newly_saved.append((IMAGES_STORAGE_DIR, g_fn))
                 saved_gallery.append(g_fn)
         with get_db() as conn:
-            conn.execute(
-                """
+            db_execute(
+                conn,
+                f"""
                 UPDATE mods SET
                     title = ?, short_description = ?, detailed_description = ?, features = ?,
                     install_instructions = ?, category_id = ?, cover_image = ?, thumbnail_image = ?,
                     youtube_url = ?, youtube_id = ?, mod_filename = ?, mod_original_filename = ?,
                     mod_file_size = ?, mod_file_ext = ?, is_featured = ?, is_popular = ?,
-                    is_new = ?, is_published = ?, updated_at = datetime('now')
+                    is_new = ?, is_published = ?, updated_at = {utc_now_sql(conn)}
                 WHERE id = ?
                 """,
                 (
@@ -1274,20 +1302,24 @@ async def admin_update_mod(
                 ),
             )
 
-            conn.execute("DELETE FROM mod_versions WHERE mod_id = ?", (mod_id,))
+            db_execute(conn, "DELETE FROM mod_versions WHERE mod_id = ?", (mod_id,))
             for ver in dict.fromkeys(versions_list):
                 if ver:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO mod_versions (mod_id, version) VALUES (?, ?)",
+                    db_execute(
+                        conn,
+                        "INSERT INTO mod_versions (mod_id, version) VALUES (?, ?) ON CONFLICT (mod_id, version) DO NOTHING",
                         (mod_id, ver),
                     )
 
             if saved_gallery:
-                max_order = conn.execute(
-                    "SELECT COALESCE(MAX(sort_order), -1) FROM mod_images WHERE mod_id = ?", (mod_id,)
-                ).fetchone()[0]
+                max_order = db_execute(
+                    conn,
+                    "SELECT COALESCE(MAX(sort_order), -1) AS max_ord FROM mod_images WHERE mod_id = ?",
+                    (mod_id,),
+                ).fetchone()["max_ord"]
                 for idx, g_fn in enumerate(saved_gallery, start=max_order + 1):
-                    conn.execute(
+                    db_execute(
+                        conn,
                         "INSERT INTO mod_images (mod_id, image_filename, sort_order) VALUES (?, ?, ?)",
                         (mod_id, g_fn, idx),
                     )
@@ -1295,7 +1327,7 @@ async def admin_update_mod(
             if old_to_delete and is_r2_enabled():
                 _enqueue_deletes_in_tx(conn, old_to_delete)
 
-            updated_row = conn.execute("SELECT * FROM mods WHERE id = ?", (mod_id,)).fetchone()
+            updated_row = db_execute(conn, "SELECT * FROM mods WHERE id = ?", (mod_id,)).fetchone()
             result = _serialize_mod(conn, updated_row, include_details=True)
     except Exception:
         _cleanup_failed_upload_files(newly_saved)
@@ -1321,13 +1353,13 @@ def admin_toggle_mod_flags(
     if not updates:
         raise HTTPException(status_code=400, detail="Güncellenecek alan belirtilmedi.")
 
-    set_sql = ", ".join(f"{k} = ?" for k in updates) + ", updated_at = datetime('now')"
     with get_db() as conn:
-        row = conn.execute("SELECT id FROM mods WHERE id = ?", (mod_id,)).fetchone()
+        set_sql = ", ".join(f"{k} = ?" for k in updates) + f", updated_at = {utc_now_sql(conn)}"
+        row = db_execute(conn, "SELECT id FROM mods WHERE id = ?", (mod_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Mod bulunamadı.")
-        conn.execute(f"UPDATE mods SET {set_sql} WHERE id = ?", [*updates.values(), mod_id])
-        updated = conn.execute("SELECT * FROM mods WHERE id = ?", (mod_id,)).fetchone()
+        db_execute(conn, f"UPDATE mods SET {set_sql} WHERE id = ?", [*updates.values(), mod_id])
+        updated = db_execute(conn, "SELECT * FROM mods WHERE id = ?", (mod_id,)).fetchone()
         return {"mod": _serialize_mod(conn, updated, include_details=True)}
 
 
@@ -1335,10 +1367,10 @@ def admin_toggle_mod_flags(
 def admin_delete_mod(mod_id: int, _admin: dict = Depends(require_admin)):
     r2_active = is_r2_enabled()
     with get_db() as conn:
-        row = conn.execute("SELECT * FROM mods WHERE id = ?", (mod_id,)).fetchone()
+        row = db_execute(conn, "SELECT * FROM mods WHERE id = ?", (mod_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Mod bulunamadı.")
-        gallery = conn.execute("SELECT image_filename FROM mod_images WHERE mod_id = ?", (mod_id,)).fetchall()
+        gallery = db_execute(conn, "SELECT image_filename FROM mod_images WHERE mod_id = ?", (mod_id,)).fetchall()
         to_delete: list[tuple[Path, Optional[str]]] = [
             (IMAGES_STORAGE_DIR, row["cover_image"]),
             (IMAGES_STORAGE_DIR, row["thumbnail_image"]),
@@ -1347,7 +1379,7 @@ def admin_delete_mod(mod_id: int, _admin: dict = Depends(require_admin)):
         ]
         if r2_active:
             _enqueue_deletes_in_tx(conn, to_delete)
-        conn.execute("DELETE FROM mods WHERE id = ?", (mod_id,))
+        db_execute(conn, "DELETE FROM mods WHERE id = ?", (mod_id,))
 
     if r2_active:
         process_r2_delete_queue_batch()
@@ -1362,7 +1394,8 @@ def admin_delete_mod(mod_id: int, _admin: dict = Depends(require_admin)):
 def admin_delete_gallery_image(mod_id: int, image_id: int, _admin: dict = Depends(require_admin)):
     r2_active = is_r2_enabled()
     with get_db() as conn:
-        row = conn.execute(
+        row = db_execute(
+            conn,
             "SELECT id, image_filename FROM mod_images WHERE id = ? AND mod_id = ?",
             (image_id, mod_id),
         ).fetchone()
@@ -1370,7 +1403,7 @@ def admin_delete_gallery_image(mod_id: int, image_id: int, _admin: dict = Depend
             raise HTTPException(status_code=404, detail="Galeri görseli bulunamadı.")
         if r2_active:
             _enqueue_deletes_in_tx(conn, [(IMAGES_STORAGE_DIR, row["image_filename"])])
-        conn.execute("DELETE FROM mod_images WHERE id = ?", (image_id,))
+        db_execute(conn, "DELETE FROM mod_images WHERE id = ?", (image_id,))
     if r2_active:
         process_r2_delete_queue_batch()
     else:
@@ -1398,16 +1431,19 @@ async def admin_create_category(
 
     try:
         with get_db() as conn:
-            exists = conn.execute(
-                "SELECT id FROM categories WHERE name = ? OR slug = ?", (clean_name, slug)
+            exists = db_execute(
+                conn,
+                "SELECT id FROM categories WHERE LOWER(name) = LOWER(?) OR slug = ?",
+                (clean_name, slug),
             ).fetchone()
             if exists:
                 raise HTTPException(status_code=409, detail="Bu isimde bir kategori zaten var.")
-            cur = conn.execute(
+            new_cat_id = insert_returning_id(
+                conn,
                 "INSERT INTO categories (name, slug, description, image_filename) VALUES (?, ?, ?, ?)",
                 (clean_name, slug, description.strip(), img_fn),
             )
-            cat_row = conn.execute("SELECT * FROM categories WHERE id = ?", (cur.lastrowid,)).fetchone()
+            cat_row = db_execute(conn, "SELECT * FROM categories WHERE id = ?", (new_cat_id,)).fetchone()
             return {"category": _serialize_category(cat_row)}
     except Exception:
         _cleanup_failed_upload_files([(IMAGES_STORAGE_DIR, img_fn)])
@@ -1423,7 +1459,7 @@ async def admin_update_category(
     _admin: dict = Depends(require_admin),
 ):
     with get_db() as conn:
-        existing = conn.execute("SELECT * FROM categories WHERE id = ?", (cat_id,)).fetchone()
+        existing = db_execute(conn, "SELECT * FROM categories WHERE id = ?", (cat_id,)).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Kategori bulunamadı.")
 
@@ -1444,19 +1480,21 @@ async def admin_update_category(
 
     try:
         with get_db() as conn:
-            dup = conn.execute(
-                "SELECT id FROM categories WHERE (name = ? OR slug = ?) AND id != ?",
+            dup = db_execute(
+                conn,
+                "SELECT id FROM categories WHERE (LOWER(name) = LOWER(?) OR slug = ?) AND id != ?",
                 (clean_name, slug, cat_id),
             ).fetchone()
             if dup:
                 raise HTTPException(status_code=409, detail="Bu isimde başka bir kategori zaten var.")
-            conn.execute(
+            db_execute(
+                conn,
                 "UPDATE categories SET name = ?, slug = ?, description = ?, image_filename = ? WHERE id = ?",
                 (clean_name, slug, description.strip(), img_fn, cat_id),
             )
             if old_img and is_r2_enabled():
                 _enqueue_deletes_in_tx(conn, [(IMAGES_STORAGE_DIR, old_img)])
-            cat_row = conn.execute("SELECT * FROM categories WHERE id = ?", (cat_id,)).fetchone()
+            cat_row = db_execute(conn, "SELECT * FROM categories WHERE id = ?", (cat_id,)).fetchone()
     except Exception:
         if new_img:
             _cleanup_failed_upload_files([(IMAGES_STORAGE_DIR, new_img)])
@@ -1474,12 +1512,12 @@ async def admin_update_category(
 def admin_delete_category(cat_id: int, _admin: dict = Depends(require_admin)):
     r2_active = is_r2_enabled()
     with get_db() as conn:
-        existing = conn.execute("SELECT * FROM categories WHERE id = ?", (cat_id,)).fetchone()
+        existing = db_execute(conn, "SELECT * FROM categories WHERE id = ?", (cat_id,)).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Kategori bulunamadı.")
         if r2_active and existing["image_filename"]:
             _enqueue_deletes_in_tx(conn, [(IMAGES_STORAGE_DIR, existing["image_filename"])])
-        conn.execute("DELETE FROM categories WHERE id = ?", (cat_id,))
+        db_execute(conn, "DELETE FROM categories WHERE id = ?", (cat_id,))
     if r2_active and existing["image_filename"]:
         process_r2_delete_queue_batch()
     else:
@@ -1498,7 +1536,7 @@ def sitemap_xml(request: Request):
     base = str(request.base_url).rstrip("/")
     urls = [f"{base}/", f"{base}/mods", f"{base}/categories"]
     with get_db() as conn:
-        mods = conn.execute("SELECT slug, updated_at FROM mods WHERE is_published = 1").fetchall()
+        mods = db_execute(conn, "SELECT slug, updated_at FROM mods WHERE is_published = 1").fetchall()
         for m in mods:
             urls.append(f"{base}/mod/{m['slug']}")
     xml_items = "\n".join(f"  <url><loc>{u}</loc></url>" for u in urls)
