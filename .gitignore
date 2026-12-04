@@ -1,0 +1,25 @@
+# Secrets and environment
+.env
+.env.*
+!.env.example
+**/data/.secret_key
+**/.secret_key
+
+# Runtime data and uploaded content
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+storage/
+data/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
