@@ -367,28 +367,38 @@ def test_pg_category_mod_crud_versions_fk_and_rollback():
                 json={"identifier": "pg_admin", "password": "PgStrongAdminPassword_2026!"},
             )
             assert r_adm.status_code == 200
+            csrf = {"X-CSRF-Token": client.cookies.get("mcpe_csrf", "")}
 
-            c_resp = client.post("/api/admin/categories", data={"name": "PgTestCat", "description": "PG"})
+            c_resp = client.post(
+                "/api/admin/categories",
+                data={"name": "PgTestCat", "description": "PG"},
+                headers=csrf,
+            )
             assert c_resp.status_code == 201
             cat_id = c_resp.json()["category"]["id"]
 
-            c_dup = client.post("/api/admin/categories", data={"name": "pgtestcat", "description": "dup"})
+            c_dup = client.post(
+                "/api/admin/categories",
+                data={"name": "pgtestcat", "description": "dup"},
+                headers=csrf,
+            )
             assert c_dup.status_code == 409
 
             m_resp = client.post(
                 "/api/admin/mods",
                 data={"title": "PG Mod", "category_id": str(cat_id), "versions": '["1.21.50", "1.21.50", "1.21.40"]'},
+                headers=csrf,
             )
             assert m_resp.status_code == 200
             mod_id = m_resp.json()["mod"]["id"]
             assert sorted(m_resp.json()["mod"]["versions"]) == ["1.21.40", "1.21.50"]
 
-            d_cat = client.delete(f"/api/admin/categories/{cat_id}")
+            d_cat = client.delete(f"/api/admin/categories/{cat_id}", headers=csrf)
             assert d_cat.status_code == 200
             m_detail = client.get(f"/api/mods/{mod_id}").json()["mod"]
             assert m_detail["category"] is None  # ON DELETE SET NULL
 
-            d_mod = client.delete(f"/api/admin/mods/{mod_id}")
+            d_mod = client.delete(f"/api/admin/mods/{mod_id}", headers=csrf)
             assert d_mod.status_code == 200
             with db_mod.get_db() as conn:
                 vcnt = conn.execute("SELECT COUNT(*) AS cnt FROM mod_versions WHERE mod_id = %s", (mod_id,)).fetchone()["cnt"]
