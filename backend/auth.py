@@ -9,7 +9,7 @@ from typing import Optional
 from fastapi import Depends, HTTPException, Request, status
 
 from . import config as cfg
-from .database import get_db
+from .database import db_execute, get_db
 
 
 def hash_password(password: str, salt: Optional[str] = None) -> str:
@@ -134,7 +134,8 @@ def get_current_user_optional(request: Request) -> Optional[dict]:
         return None
     user_id = payload.get("sub")
     with get_db() as conn:
-        row = conn.execute(
+        row = db_execute(
+            conn,
             "SELECT id, username, email, role, is_active, token_version, created_at FROM users WHERE id = ?",
             (user_id,),
         ).fetchone()
@@ -147,7 +148,8 @@ def get_current_user_optional(request: Request) -> Optional[dict]:
 
 def bump_user_token_version(user_id: int) -> None:
     with get_db() as conn:
-        conn.execute(
+        db_execute(
+            conn,
             "UPDATE users SET token_version = token_version + 1 WHERE id = ?",
             (user_id,),
         )

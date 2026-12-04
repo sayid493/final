@@ -8,7 +8,7 @@ from typing import Iterator, Optional
 from fastapi import HTTPException
 
 from . import config as cfg
-from .database import get_db
+from .database import begin_write_tx, db_execute, get_db, is_postgres_conn
 from .utils import atomic_move_no_overwrite, resolve_safe_storage_path
 
 logger = logging.getLogger("bedrockvault.storage")
@@ -258,9 +258,10 @@ def _now_ts() -> int:
 
 
 def enqueue_r2_delete(conn, object_key: str, now: Optional[int] = None) -> None:
-    """Enqueue an R2 object key for deletion inside the caller's active SQLite transaction."""
+    """Enqueue an R2 object key for deletion inside the caller's active DB transaction."""
     ts = _now_ts() if now is None else int(now)
-    conn.execute(
+    db_execute(
+        conn,
         """
         INSERT INTO r2_delete_queue (object_key, attempts, next_attempt_at, lease_until, lease_token, last_error, created_at, updated_at)
         VALUES (?, 0, ?, 0, '', '', ?, ?)
@@ -275,12 +276,13 @@ def _claim_r2_delete_tasks(
     lease_seconds: int = R2_DELETE_LEASE_SECONDS,
     now: Optional[int] = None,
 ) -> list[tuple[int, str, int, str, int]]:
-    """Atomically claim due tasks with unique per-claim lease tokens inside BEGIN IMMEDIATE."""
+    """Atomically claim due tasks with unique per-claim lease tokens."""
     claim_ts = _now_ts() if now is None else int(now)
     claimed: list[tuple[int, str, int, str, int]] = []
     with get_db() as conn:
-        conn.execute("BEGIN IMMEDIATE;")
-        rows = conn.execute(
+        begin_write_tx(conn)
+        rows = db_execute(
+            conn,
             """
             SELECT id, object_key, attempts
             FROM r2_delete_queue
@@ -289,10 +291,19 @@ def _claim_r2_delete_tasks(
             LIMIT ?
             """,
             (claim_ts, claim_ts, batch_size),
+            pg_sql="""
+            SELECT id, object_key, attempts
+            FROM r2_delete_queue
+            WHERE next_attempt_at <= %s AND lease_until <= %s
+            ORDER BY next_attempt_at ASC, id ASC
+            LIMIT %s
+            FOR UPDATE SKIP LOCKED
+            """,
         ).fetchall()
         for row in rows:
             lease_token = secrets.token_hex(16)
-            cur = conn.execute(
+            cur = db_execute(
+                conn,
                 """
                 UPDATE r2_delete_queue
                 SET lease_until = ?, lease_token = ?, updated_at = ?
@@ -315,15 +326,17 @@ def _commit_r2_delete_results(
     deleted_count = 0
     retried_count = 0
     with get_db() as conn:
-        conn.execute("BEGIN IMMEDIATE;")
+        begin_write_tx(conn)
         for row_id, lease_token in deleted_items:
-            cur = conn.execute(
+            cur = db_execute(
+                conn,
                 "DELETE FROM r2_delete_queue WHERE id = ? AND lease_token = ?",
                 (row_id, lease_token),
             )
             deleted_count += cur.rowcount
         for row_id, lease_token, new_attempts, next_ts, safe_err, done_ts in retry_items:
-            cur = conn.execute(
+            cur = db_execute(
+                conn,
                 """
                 UPDATE r2_delete_queue
                 SET attempts = ?, next_attempt_at = ?, lease_until = 0, lease_token = '', last_error = ?, updated_at = ?

@@ -8,6 +8,10 @@ MODS_STORAGE_DIR = STORAGE_DIR / "mods"
 IMAGES_STORAGE_DIR = STORAGE_DIR / "images"
 DATA_DIR = BASE_DIR / "data"
 DB_PATH = Path(os.environ.get("MCPE_DB_PATH", str(DATA_DIR / "mcpe_platform.db")))
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+DB_POOL_MIN_SIZE = int(os.environ.get("MCPE_DB_POOL_MIN_SIZE", "1"))
+DB_POOL_MAX_SIZE = int(os.environ.get("MCPE_DB_POOL_MAX_SIZE", "4"))
+DB_CONNECT_TIMEOUT = int(os.environ.get("MCPE_DB_CONNECT_TIMEOUT", "10"))
 
 FRONTEND_DIR = BASE_DIR / "frontend"
 TEMPLATES_DIR = FRONTEND_DIR / "templates"
@@ -139,6 +143,9 @@ def validate_config() -> None:
         "AUTH_RATE_LIMIT_ADMIN_WINDOW": AUTH_RATE_LIMIT_ADMIN_WINDOW,
         "AUTH_RATE_LIMIT_REGISTER_MAX": AUTH_RATE_LIMIT_REGISTER_MAX,
         "AUTH_RATE_LIMIT_REGISTER_WINDOW": AUTH_RATE_LIMIT_REGISTER_WINDOW,
+        "DB_POOL_MIN_SIZE": DB_POOL_MIN_SIZE,
+        "DB_POOL_MAX_SIZE": DB_POOL_MAX_SIZE,
+        "DB_CONNECT_TIMEOUT": DB_CONNECT_TIMEOUT,
     }
     for name, value in positive_limits.items():
         if value <= 0:
@@ -158,6 +165,11 @@ def validate_config() -> None:
         )
     if set_count == len(r2_values) and not R2_ENDPOINT_URL.startswith(("https://", "http://")):
         raise ValueError("R2_ENDPOINT_URL geçerli bir http(s):// adresi olmalıdır.")
+
+    if DB_POOL_MIN_SIZE > DB_POOL_MAX_SIZE:
+        raise ValueError("DB_POOL_MIN_SIZE değeri DB_POOL_MAX_SIZE değerinden büyük olamaz.")
+    if DATABASE_URL and not DATABASE_URL.startswith(("postgresql://", "postgres://")):
+        raise ValueError("DATABASE_URL geçerli bir postgresql:// veya postgres:// adresi olmalıdır.")
 
 
 validate_config()
